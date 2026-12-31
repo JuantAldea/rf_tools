@@ -1,5 +1,5 @@
 """A pretend radio: what is typed, and above all when it must not be keyed."""
-import contextlib, io, sys, unittest
+import contextlib, io, os, signal, sys, tempfile, time, unittest
 import rt950
 
 class Pretend(rt950.Radio):
@@ -69,6 +69,33 @@ class Control(unittest.TestCase):
                 self.assertEqual(rt950.follow(r, 433.9, [sys.executable, "-c", say.format(text)]), 0)
             self.assertEqual(r.keyed(), keyed)
             self.assertIn("starting", out.getvalue())
+
+    def test_a_failed_transmission_is_an_error(self):
+        """The link tool can fail after every check was right: it says so only in its exit code and on stderr."""
+        with tempfile.TemporaryDirectory() as t:
+            tool = os.path.join(t, "link.py")
+            with open(tool, "w") as f:
+                f.write("import sys\nwhat = sys.argv[2]\nif what == 'key': sys.exit('device disconnected')\n"
+                        "print('bar dry=1' if what == 'ui' else 'A* vfo 433.90000 MHz NFM low txtone 0x0000 rxtone 0x0000 offset 0.0')")
+            with self.assertRaisesRegex(rt950.Refused, "device disconnected"):
+                rt950.Radio(tool, "", wait=0).key(433.9, 2)
+
+    def test_ctrl_c_lets_the_measurement_close(self):
+        """Ctrl-C reaches both programs: the measurement needs a moment to close the receiver."""
+        with tempfile.TemporaryDirectory() as t:
+            closed, pid = os.path.join(t, "closed"), os.path.join(t, "pid")
+            program = ("import os, signal, time\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                       f"open({pid!r}, 'w').write(str(os.getpid()))\n"
+                       "try:\n    print('Transmit a plain carrier on', flush=True); time.sleep(20)\n"
+                       f"except KeyboardInterrupt:\n    time.sleep(.5); open({closed!r}, 'w')")
+            class Interrupted(Pretend):
+                def key(self, mhz, seconds):
+                    os.kill(int(open(pid).read()), signal.SIGINT)
+                    time.sleep(.1)
+                    raise KeyboardInterrupt
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                rt950.follow(Interrupted(), 433.9, [sys.executable, "-c", program])
+            self.assertTrue(os.path.exists(closed))
 
     def test_digits(self):
         self.assertEqual(rt950.digits_of(433.9), "433900")

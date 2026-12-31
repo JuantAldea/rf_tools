@@ -1,5 +1,5 @@
 """python3 -m unittest: made-up signals with a known error, no dongle needed."""
-import unittest
+import json, os, signal, socket, subprocess, sys, tempfile, time, unittest
 import numpy as np
 import rtlppm as r
 
@@ -105,6 +105,59 @@ class Signals(unittest.TestCase):
             got, clear = r.coarse(rows)
             self.assertAlmostEqual(got, ppm, delta=0.2)
             self.assertGreater(clear, 0.05)
+
+RTL_TCP = """#!{python}
+import os, socket, sys, time
+s = socket.create_server(("127.0.0.1", int(sys.argv[sys.argv.index("-p") + 1])))
+c = s.accept()[0]
+open({pid!r}, "w").write(str(os.getpid()))
+try:
+    c.sendall(b"RTL0" + bytes(8))
+    while True:
+        c.sendall(bytes(range(256)) * 400)
+        time.sleep(0.02)
+except OSError:
+    time.sleep(60)  # like the real one, it stays when its client goes
+"""
+
+class Ending(unittest.TestCase):
+    def test_closes_the_dongle_when_ended(self):
+        """Ended by another program (rt950.py, timeout), it must not leave rtl_tcp holding the dongle."""
+        with tempfile.TemporaryDirectory() as t:
+            tool, pid, stations = (os.path.join(t, n) for n in ("rtl_tcp", "pid", "stations.json"))
+            with open(tool, "w") as f:
+                f.write(RTL_TCP.format(python=sys.executable, pid=pid))
+            os.chmod(tool, 0o755)
+            with open(stations, "w") as f:
+                json.dump(dict(coarse_ppm=0, stations=[dict(kind="tv", mhz=474.0, quality=0.5, gain=14.4)]), f)
+            with socket.create_server(("127.0.0.1", 0)) as free:
+                port = free.getsockname()[1]
+            p = subprocess.Popen([sys.executable, r.__file__, "--port", str(port), "--stations", stations, "measure"],
+                                 env=os.environ | {"PATH": t + os.pathsep + os.environ["PATH"]},
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                for _ in range(100):
+                    if os.path.exists(pid) and os.path.getsize(pid):
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.5)
+                p.send_signal(signal.SIGTERM)
+                self.assertNotEqual(p.wait(15), 0)
+                with open(pid) as f, self.assertRaises(ProcessLookupError, msg="rtl_tcp is still running"):
+                    os.kill(int(f.read()), 0)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)  # its helpers, if it left any
+                except ProcessLookupError:
+                    pass
+                try:
+                    with open(pid) as f:
+                        os.kill(int(f.read()), signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
 
 if __name__ == "__main__":
     unittest.main()

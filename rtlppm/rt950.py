@@ -19,14 +19,14 @@ class Refused(Exception):
 
 class Radio:
     def __init__(self, link, port, wait=0.5):
-        self.link, self.port, self.wait = link, port, wait
+        self.link, self.port, self.wait, self.code = link, port, wait, 0
 
     def run(self, *args, timeout=20):
         try:
             p = subprocess.run([sys.executable, self.link, self.port, *args], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Refused(f"no answer from the radio in {timeout:.0f} s")
-        self.error = p.stderr.strip().splitlines()[-1:] or ["no answer"]
+        self.code, self.error = p.returncode, p.stderr.strip().splitlines()[-1:] or ["no answer"]
         return p.stdout
 
     def read(self, *args):
@@ -93,6 +93,8 @@ class Radio:
         t = self.run("key", "--slot", "a", "--seconds", f"{seconds:g}", timeout=seconds + 20)
         if m := re.search(r"^(refused|the radio unkeyed): .*", t, re.M):
             raise Refused(m[0])
+        if self.code:
+            raise Refused(f"the transmission failed: {self.error[0]}")
         return t
 
 def digits_of(mhz):
@@ -127,9 +129,15 @@ def follow(radio, mhz, command):
                 radio.key(mhz, 4)
             else:
                 time.sleep(0.2)
+    except KeyboardInterrupt:
+        try:
+            p.wait(10)  # it got the same Ctrl-C, and is closing the receiver
+        except subprocess.TimeoutExpired:
+            pass
+        raise
     finally:
         if p.poll() is None:
-            p.terminate()
+            p.terminate()  # rtlppm.py closes the receiver on this too
         p.wait()
         t.join(5)
     return p.returncode

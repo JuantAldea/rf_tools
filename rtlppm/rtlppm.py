@@ -12,7 +12,7 @@ For an SDRplay RSP1 or a clone, put --radio rsp1 before the command. Each comman
 Only the signals' fixed timing structure is used: nothing is decoded. Needs numpy, and rtl_tcp (from rtl-sdr) or, for the
 RSP1, SoapySDR with its SDRplay module.
 """
-import argparse, atexit, ctypes, ctypes.util, json, math, os, socket, struct, subprocess, sys, time
+import argparse, atexit, ctypes, ctypes.util, json, math, os, signal, socket, struct, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
@@ -578,6 +578,7 @@ def main():
     p.add_argument("--gain", type=float, metavar="DB", help=f"{gain} ({Dongle.TUNE}, RSP1 {RSP1.TUNE})")
     a = ap.parse_args()
     a.stations = a.stations or os.path.join(here, "stations-rsp1.json" if a.radio == "rsp1" else "stations.json")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # ended by another program: close the receiver first
     try:
         a.run(a)
     except KeyboardInterrupt:
