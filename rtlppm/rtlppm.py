@@ -468,7 +468,7 @@ def measure_carrier(a):
         list(pool.map(abs, range(4)))
         d = radio(a)
         gain = d.NEAR if a.gain is None else a.gain
-        ref, rng, got, clipped = References(a, d, pool), np.random.default_rng(), [], 0
+        ref, rng, got, clipped, tries = References(a, d, pool), np.random.default_rng(), [], 0, 0
         def refs(sec):
             t0 = time.time()
             while time.time() - t0 < sec:
@@ -485,8 +485,13 @@ def measure_carrier(a):
             clipped += clip > 1e-3
             if clip <= 1e-3 and (v := carrier(x, TETRA_FS, f - c)) is not None:
                 got.append(v / a.mhz)
-            say(f"{len(got)} of {a.readings} readings" + ("; too strong: move it away or lower --gain" if clip > 1e-3 else ""))
+            tries += 1
+            now = f"{len(got)} of {a.readings} readings" + ("; too strong: move it away or lower --gain" if clip > 1e-3 else "")
+            say(now)
+            if not sys.stdout.isatty() and tries % 15 == 0:  # in a log, a line every few seconds
+                print(now, flush=True)
         say("")
+        print(f"{len(got)} good readings, {clipped} too strong", flush=True)
         if len(got) < 5:
             sys.exit(f"too strong for {d.NAME}: move it away or lower --gain" if clipped else "no steady carrier seen")
         print("got it, you can stop transmitting", flush=True)

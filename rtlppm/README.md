@@ -3,7 +3,10 @@
 Measures how far off an RTL-SDR's or SDRplay RSP1's frequency is, using transmitters that are already on the air: TV (DVB-T), mobile masts
 (LTE, and 5G at 15 kHz spacing) and TETRA base stations. It can then measure your own transmitter's error too.
 
-It only receives, and it decodes nothing: it uses the signals' fixed timing structure, not what they carry.
+- **[Calibration manual](CALIBRATION.md):** step by step for the receiver, a radio and a UV-K5's correction.
+- **[Controlling an RT-950 Pro](RT950.md):** a script that sets it up and keys it over the cable, and what can go wrong.
+
+`rtlppm.py` only receives, and it decodes nothing: it uses the signals' fixed timing structure, not what they carry.
 
 ## You need
 
