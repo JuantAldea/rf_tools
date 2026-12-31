@@ -1,5 +1,5 @@
 """A pretend radio: what is typed, and above all when it must not be keyed."""
-import unittest
+import contextlib, io, sys, unittest
 import rt950
 
 class Pretend(rt950.Radio):
@@ -58,6 +58,17 @@ class Control(unittest.TestCase):
         r.set(145.25)
         self.assertEqual(r.s["mhz"], 145.25)
         self.assertEqual([a[1] for a in r.sent if a[0] == "keys"], ["BACK", "1 4 5 2 5 0", "OK"])
+
+    def test_follows_the_measurement(self):
+        """Keys only between the request and the last reading."""
+        say = "import time; print('starting', flush=True); time.sleep(.3); {}time.sleep(.3)"
+        ask = "print('Transmit a plain carrier on', flush=True); time.sleep(.5); print('30 good readings', flush=True); "
+        for text, keyed in ((ask, True), ("", False)):
+            r = Pretend()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(rt950.follow(r, 433.9, [sys.executable, "-c", say.format(text)]), 0)
+            self.assertEqual(r.keyed(), keyed)
+            self.assertIn("starting", out.getvalue())
 
     def test_digits(self):
         self.assertEqual(rt950.digits_of(433.9), "433900")

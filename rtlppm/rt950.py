@@ -9,7 +9,7 @@
 It runs Ferrite's own tools/ferrite_link.py, which is not part of this project: give its path with --link, or in the
 FERRITE_LINK variable. That tool needs pyserial. See RT950.md.
 """
-import argparse, os, re, subprocess, sys, time
+import argparse, os, re, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SLOT = re.compile(r"^A(\*?) vfo (\d+\.\d+) MHz (\w+) (\w+) txtone (0x[0-9A-Fa-f]+) rxtone (0x[0-9A-Fa-f]+) offset (-?[\d.]+)", re.M)
@@ -107,25 +107,31 @@ def measure(radio, mhz, extra):
     before, after = [], extra
     if extra[:1] == ["--radio"]:  # rtlppm.py wants its general options before the command
         before, after = extra[:2], extra[2:]
-    p = subprocess.Popen([sys.executable, "-u", os.path.join(HERE, "rtlppm.py"), *before, "carrier", str(mhz), *after],
-                         stdout=subprocess.PIPE, text=True)
-    os.set_blocking(p.stdout.fileno(), False)
-    text, on = "", False
+    return follow(radio, mhz, [sys.executable, "-u", os.path.join(HERE, "rtlppm.py"), *before, "carrier", str(mhz), *after])
+
+def follow(radio, mhz, command):
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+    asked, enough = threading.Event(), threading.Event()
+    def listen():
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            if "Transmit a plain carrier" in line:
+                asked.set()
+            if "good readings" in line:
+                enough.set()
+    t = threading.Thread(target=listen, daemon=True)
+    t.start()
     try:
         while p.poll() is None:
-            new = p.stdout.read() or ""
-            print(new, end="", flush=True)
-            text += new
-            on = "Transmit a plain carrier" in text and "good readings" not in text
-            if on:
+            if asked.is_set() and not enough.is_set():
                 radio.key(mhz, 4)
             else:
                 time.sleep(0.2)
-        print(p.stdout.read() or "", end="", flush=True)
     finally:
         if p.poll() is None:
             p.terminate()
-            p.wait()
+        p.wait()
+        t.join(5)
     return p.returncode
 
 def main():
