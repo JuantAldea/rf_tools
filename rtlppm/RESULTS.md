@@ -127,7 +127,27 @@ tuned off by a known amount, as if its clock were that much faster. It used eigh
 | -4.00 | -4.02 ppm | -0.02 |
 
 It finds a change to within 0.05 ppm. But every run is some 0.13 ppm under the SDRs' +0.09, which is why it gives its results as
-+- 0.16 ppm. Tested on this one radio, in one place.
++- 0.16 ppm. These runs were on one radio, in one place.
+
+**A wider weak-signal filter gives the same result.** On a weak signal the radio's chip changes to a much narrower filter, and the
+level drops at once: 16 kHz from the middle of one station it read -102 dBm, and -76 with that filter as wide as the normal one.
+`selfcheck` stays closer in because of that. The same evening, one run after the other, with the charger unplugged:
+
+| Weak-signal filter | Edges measured | Error | Stations used | One scatters by |
+|---|---|---|---|---|
+| As Ferrite sets it | 13 to 14 kHz out | +0.02 +- 0.16 ppm | 8 of 9 | 0.13 ppm |
+| Widened | 13 to 14 kHz out | -0.02 +- 0.16 ppm | 7 of 8 | 0.16 ppm |
+| Widened | 15 to 17 kHz out | +0.07 +- 0.18 ppm | 7 of 8 | 0.24 ppm |
+
+- On the seven good stations that the first two runs share, they differ by 0.05 +- 0.03 ppm: too little to be sure of.
+- In the last run one station was left out by hand, the one the other two left out by themselves. With it: +0.15 ppm.
+- Widened, weaker stations can be measured. In another test that changed the filter back and forth, it was 9 of 10 stations
+  instead of 8.
+- Further out is no better: the stations agree less.
+- The station left out read 1.4 ppm low in the afternoon and 1.6 high that evening, when the signal levels were different too. A
+  transmitter doesn't change like that: it is how its signal arrives.
+
+`selfcheck` can't widen the filter itself. That took a test build of Ferrite, with its command `bk rxif 4808`.
 
 **TV and mobile don't work for the radio.** It hears only a sliver of such wide signals. Inside the TV channels it read much the
 same level as between them. Two mobile carriers near 783 and 816 MHz stood out by some 10 dB, but their edges were blurred and
