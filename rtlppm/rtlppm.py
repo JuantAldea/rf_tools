@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Measure and correct an RTL-SDR's frequency error from TV, mobile and TETRA transmitters. Receive only.
+"""Measure and correct an RTL-SDR's or RSP1's frequency error from TV, mobile and TETRA transmitters. Receive only.
 
     rtlppm.py scan                  find usable stations here (once per place)
-    rtlppm.py measure               the dongle's error in ppm
+    rtlppm.py measure               the receiver's error in ppm
     rtlppm.py check --ppm 0.39      the error left with a correction applied, against none
-    rtlppm.py carrier 433.89        a transmitter's own error, the dongle's taken out
+    rtlppm.py carrier 433.89        a transmitter's own error, the receiver's taken out
     rtlppm.py tune 433.9            live reading of a nearby transmitter while you adjust it
 
-Only the signals' fixed timing structure is used: nothing is decoded. Needs numpy and rtl_tcp (from rtl-sdr).
+For an SDRplay RSP1 or a clone, put --radio rsp1 before the command. Each command has its own help: rtlppm.py tune -h
+
+Only the signals' fixed timing structure is used: nothing is decoded. Needs numpy, and rtl_tcp (from rtl-sdr) or, for the
+RSP1, SoapySDR with its SDRplay module.
 """
-import argparse, atexit, json, os, socket, struct, subprocess, sys, time
+import argparse, atexit, ctypes, ctypes.util, json, math, os, socket, struct, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 
@@ -25,9 +28,22 @@ KINDS = {"mobile": (LTE_FS, 0.45), "tv": (DVB_FS, 0.4), "tetra": (TETRA_FS, 0.6)
 # ---- signals: each gives (offset in Hz, the step it repeats at, quality 0-1) ----
 
 def iq(raw):
+    """Samples and the share of them that clip. The dongle gives bytes, the RSP1 (16-bit samples, the rate wanted)."""
+    if isinstance(raw, tuple):
+        a, rate = raw
+        x = (a[::2] + 1j * a[1::2]).astype(np.complex64) / 32768
+        return slower(x - x.mean(), RSP1.FS, rate), float(np.mean(np.abs(a.astype(np.int32)) > 31000))
     a = np.frombuffer(raw, np.uint8).astype(np.float32) - 127.5
     x = (a[::2] + 1j * a[1::2]) / 127.5
     return x - x.mean(), float(np.mean(np.abs(a) > 126))
+
+def slower(x, have, want):
+    """The same signal at a lower rate: the middle of its spectrum."""
+    g = math.gcd(have, want)
+    n = len(x) // (2 * have // g) * (2 * have // g)
+    m = n * want // have
+    f = np.fft.fft(x[:n])
+    return np.fft.ifft(np.concatenate([f[:m // 2], f[n - m // 2:]])) * (m / n)
 
 def wrap(v, step):
     return (v + step / 2) % step - step / 2
@@ -39,7 +55,7 @@ def mobile(x, centre):
     m = (np.conj(x[:n]) * x[128:n + 128]).reshape(-1, 960).mean(0)
     rel = np.abs(m) / np.mean(np.abs(x[:n]) ** 2)
     top = rel.max()
-    f = np.angle(m[rel > 0.6 * top].sum()) / (2 * np.pi * 128 / LTE_FS)
+    f = float(np.angle(m[rel > 0.6 * top].sum())) / (2 * np.pi * 128 / LTE_FS)  # in single precision, 64 Hz steps
     return wrap(f + centre, 5000), 5000, float(min(top, 1)) if top > 5 * np.median(rel) else 0.0
 
 def tv(x, centre):
@@ -99,9 +115,14 @@ def carrier(x, rate, offset):
     return k[0] / (2 * np.pi)
 
 
-# ---- the dongle ----
+# ---- the receivers ----
 
 class Dongle:
+    """An RTL-SDR, through rtl_tcp."""
+    NAME = "the dongle"
+    GAINS = (40.2, 28.0, 14.4, 0.9)  # to try on a station, highest first
+    LOOK, NEAR, TUNE = 36.4, 0.9, 14.4  # to look for TETRA, for a transmitter close by, and to adjust one
+
     def __init__(self, port, ppm=0.0):
         if socket.socket().connect_ex(("127.0.0.1", port)) == 0:
             sys.exit(f"port {port} is in use: another rtl_tcp? Choose one with --port")
@@ -148,6 +169,9 @@ class Dongle:
             b += g
         return bytes(b)
 
+    def advice(self, ppm):
+        return f"crystal {round(XTAL * (1 - ppm * 1e-6))} Hz"
+
     def take(self, centre, rate, gain, sec):
         self.cmd(2, rate)
         self.cmd(4, round(gain * 10))
@@ -164,6 +188,104 @@ class Dongle:
         except subprocess.TimeoutExpired:
             self.p.kill()
 
+class RSP1:
+    """An SDRplay RSP1 or a clone, through SoapySDR's C library and SDRplay's driver. Always at one sample rate, which
+    iq() brings down to the one each signal needs: the driver has none between 1 and 2 MS/s."""
+    NAME = "the RSP1"
+    FS = 4_000_000
+    GAINS = (56, 46, 36, 20)
+    LOOK, NEAR, TUNE = 52, 0, 20
+    RX = 1
+
+    def __init__(self, ppm=0.0):
+        name = ctypes.util.find_library("SoapySDR")
+        if not name:
+            sys.exit("SoapySDR not found: install it and its SDRplay module (SoapySDRPlay3)")
+        self.lib = lib = ctypes.CDLL(name)
+        ptr, num, size, text = ctypes.c_void_p, ctypes.c_double, ctypes.c_size_t, ctypes.c_char_p
+        for f, gives, takes in (("makeStrArgs", ptr, [text]), ("unmake", ctypes.c_int, [ptr]), ("lastError", text, []),
+                                ("setSampleRate", ctypes.c_int, [ptr, ctypes.c_int, size, num]),
+                                ("setBandwidth", ctypes.c_int, [ptr, ctypes.c_int, size, num]),
+                                ("setGainMode", ctypes.c_int, [ptr, ctypes.c_int, size, ctypes.c_bool]),
+                                ("setGainElement", ctypes.c_int, [ptr, ctypes.c_int, size, text, num]),
+                                ("setFrequencyComponent", ctypes.c_int, [ptr, ctypes.c_int, size, text, num, ptr]),
+                                ("setupStream", ptr, [ptr, ctypes.c_int, text, ptr, size, ptr]),
+                                ("activateStream", ctypes.c_int, [ptr, ptr, ctypes.c_int, ctypes.c_longlong, size]),
+                                ("deactivateStream", ctypes.c_int, [ptr, ptr, ctypes.c_int, ctypes.c_longlong]),
+                                ("closeStream", ctypes.c_int, [ptr, ptr]),
+                                ("readStream", ctypes.c_int, [ptr, ptr, ptr, size, ptr, ptr, ctypes.c_long])):
+            f = getattr(lib, "SoapySDRDevice_" + f)
+            f.restype, f.argtypes = gives, takes
+        call = ctypes.CFUNCTYPE(None, ctypes.c_int, text)
+        self.log = call(lambda level, m: level <= 3 and print(m.decode(errors="replace"), file=sys.stderr))  # errors only
+        lib.SoapySDR_registerLogHandler(self.log)
+        self.d = self.s = None
+        atexit.register(self.close)
+        self.d = lib.SoapySDRDevice_makeStrArgs(b"driver=sdrplay")
+        if not self.d:
+            sys.exit("no RSP1 found: is another program using it? If libmirisdr had it last, unplug it and plug it in again")
+        self.ok(lib.SoapySDRDevice_setSampleRate(self.d, self.RX, 0, self.FS))
+        self.ok(lib.SoapySDRDevice_setBandwidth(self.d, self.RX, 0, 5e6))
+        self.ok(lib.SoapySDRDevice_setGainMode(self.d, self.RX, 0, False))
+        self.set("RF", 500e6)
+        self.crystal(ppm)
+        self.s = lib.SoapySDRDevice_setupStream(self.d, self.RX, b"CS16", None, 0, None)
+        if not self.s:
+            self.ok(-1)
+        self.ok(lib.SoapySDRDevice_activateStream(self.d, self.s, 0, 0, 0))
+
+    def ok(self, r):
+        if r:
+            sys.exit(f"the RSP1 refused: {(self.lib.SoapySDRDevice_lastError() or b'').decode() or r}")
+
+    def set(self, what, v):
+        self.ok(self.lib.SoapySDRDevice_setFrequencyComponent(self.d, self.RX, 0, what.encode(), float(v), None))
+
+    def crystal(self, ppm):
+        """The driver's own correction has the other sign: reads high, so correct downwards."""
+        self.set("CORR", -ppm)
+
+    def advice(self, ppm):
+        return f"PPM setting for SDRplay's driver {-ppm:+.2f}"
+
+    def gain(self, db):
+        """0 to 65 dB. Below 26 the front end is turned down too: that protects it from a transmitter close by."""
+        db = round(min(max(db, 0), 65))
+        for name, cut in ((b"RFGR", 0 if db >= 26 else 3), (b"IFGR", 85 - db if db >= 26 else 59 - db)):
+            self.ok(self.lib.SoapySDRDevice_setGainElement(self.d, self.RX, 0, name, cut))
+
+    def need(self, n):
+        """n samples in one piece: starts again if some were lost."""
+        a, got, bad, flags, t = np.empty(2 * n, np.int16), 0, 0, ctypes.c_int(), ctypes.c_longlong()
+        while got < n:
+            to = (ctypes.c_void_p * 1)(a.ctypes.data + 4 * got)
+            r = self.lib.SoapySDRDevice_readStream(self.d, self.s, to, n - got, ctypes.byref(flags), ctypes.byref(t),
+                                                   500_000)
+            if r > 0:
+                got += r
+            else:
+                got, bad = 0, bad + 1
+                if bad > 20:
+                    sys.exit("the RSP1 stopped answering")
+        return a
+
+    def take(self, centre, rate, gain, sec):
+        self.gain(gain)
+        self.set("RF", centre)
+        self.need(int(self.FS * 0.22))  # what was still on its way
+        return self.need(int(self.FS * sec)), rate
+
+    def close(self):
+        if self.s:
+            self.lib.SoapySDRDevice_deactivateStream(self.d, self.s, 0, 0)
+            self.lib.SoapySDRDevice_closeStream(self.d, self.s)
+        if self.d:
+            self.lib.SoapySDRDevice_unmake(self.d)
+        self.d = self.s = None
+
+def radio(a, ppm=0.0):
+    return RSP1(ppm) if a.radio == "rsp1" else Dongle(a.port, ppm)
+
 
 # ---- commands ----
 
@@ -174,7 +296,7 @@ def say(t):
 def usable(d, kind, centre, mhz=None):
     """A reading at the highest gain that doesn't clip, and that gain."""
     rate, sec = KINDS[kind]
-    for gain in (40.2, 28.0, 14.4, 0.9):
+    for gain in d.GAINS:
         raw = d.take(int(centre), rate, gain, sec)
         if iq(raw)[1] < 1e-3:
             break
@@ -198,7 +320,7 @@ def blocks(raw, centre):
     return out
 
 def scan(a):
-    d, found = Dongle(a.port), []
+    d, found = radio(a), []
     todo = [("tv", 474e6 + 8e6 * i) for i in range(28)]
     todo += [("mobile", m * 1e6) for lo, hi in LTE_BANDS for m in np.arange(lo + 1, hi, 1.7)]
     for i, (kind, c) in enumerate(todo):
@@ -218,7 +340,7 @@ def scan(a):
     for lo, hi in TETRA_BANDS:
         for c in np.arange(lo + 0.8, hi, 1.6) * 1e6:
             say(f"looking for tetra {c / 1e6:.1f} MHz, {len(keep)} stations so far")
-            for f in blocks(d.take(int(c), TETRA_FS, 36.4, 0.4), c):
+            for f in blocks(d.take(int(c), TETRA_FS, d.LOOK, 0.4), c):
                 mhz = round(f / (1 + ppm * 1e-6) / 12500) * 0.0125
                 if round(mhz, 4) in seen:
                     continue
@@ -232,7 +354,7 @@ def scan(a):
     json.dump(dict(coarse_ppm=round(ppm, 2), stations=keep), open(a.stations, "w"), indent=1)
     for s in keep:
         print(f"{s['kind']:7} {s['mhz']:9.4f} MHz  quality {s['quality']:.2f}  gain {s['gain']}")
-    print(f"{len(keep)} stations saved in {a.stations}; the dongle's error is about {ppm:+.1f} ppm")
+    print(f"{len(keep)} stations saved in {a.stations}; {d.NAME}'s error is about {ppm:+.1f} ppm")
     if clear < 0.1:
         print("not certain: other values fit almost as well. Compare with a frequency you know")
 
@@ -300,7 +422,7 @@ def together(res, kinds):
 def measure(a):
     with ProcessPoolExecutor(4) as pool:
         list(pool.map(abs, range(4)))  # its processes started before the dongle
-        d = Dongle(a.port)
+        d = radio(a)
         ref, t0 = References(a, d, pool), time.time()
         while time.time() - t0 < a.seconds:
             ref.round()
@@ -320,13 +442,13 @@ def measure(a):
     m, e = together(res, ref.kinds)
     t = np.array([r[3] - t0 for r in res]) / 60
     drift = np.polyfit(t, [r[4] for r in res], 1)[0]
-    print(f"the dongle reads {m:+.3f} +- {e:.3f} ppm {'high' if m > 0 else 'low'}   (drift {drift:+.3f} ppm a minute)")
-    print(f"real frequency = reading x (1 {'-' if m > 0 else '+'} {abs(m) * 1e-6:.3e}); crystal {round(XTAL * (1 - m * 1e-6))} Hz")
+    print(f"{d.NAME} reads {m:+.3f} +- {e:.3f} ppm {'high' if m > 0 else 'low'}   (drift {drift:+.3f} ppm a minute)")
+    print(f"real frequency = reading x (1 {'-' if m > 0 else '+'} {abs(m) * 1e-6:.3e}); {d.advice(m)}")
 
 def check(a):
     with ProcessPoolExecutor(4) as pool:
         list(pool.map(abs, range(4)))
-        d = Dongle(a.port)
+        d = radio(a)
         ref, t0 = References(a, d, pool), time.time()
         while time.time() - t0 < a.seconds:
             ref.round((0.0, a.ppm))
@@ -344,7 +466,8 @@ def measure_carrier(a):
     f = a.mhz * 1e6
     with ProcessPoolExecutor(4) as pool:
         list(pool.map(abs, range(4)))
-        d = Dongle(a.port)
+        d = radio(a)
+        gain = d.NEAR if a.gain is None else a.gain
         ref, rng, got, clipped = References(a, d, pool), np.random.default_rng(), [], 0
         def refs(sec):
             t0 = time.time()
@@ -358,14 +481,14 @@ def measure_carrier(a):
         end = time.time() + a.wait
         while len(got) < a.readings and time.time() < end:
             c = int(f - 250e3 + rng.integers(-60_000, 60_000))
-            x, clip = iq(d.take(c, TETRA_FS, a.gain, 0.1))
+            x, clip = iq(d.take(c, TETRA_FS, gain, 0.1))
             clipped += clip > 1e-3
             if clip <= 1e-3 and (v := carrier(x, TETRA_FS, f - c)) is not None:
                 got.append(v / a.mhz)
             say(f"{len(got)} of {a.readings} readings" + ("; too strong: move it away or lower --gain" if clip > 1e-3 else ""))
         say("")
         if len(got) < 5:
-            sys.exit("too strong for the dongle: move it away or lower --gain" if clipped else "no steady carrier seen")
+            sys.exit(f"too strong for {d.NAME}: move it away or lower --gain" if clipped else "no steady carrier seen")
         print("got it, you can stop transmitting", flush=True)
         refs(a.seconds / 2)
         d.close()
@@ -373,17 +496,18 @@ def measure_carrier(a):
     say("")
     m, e = together(res, ref.kinds)
     v, ve = stat(got)
-    print(f"as read {v:+.3f} +- {ve:.3f} ppm; the dongle {m:+.3f} +- {e:.3f}")
+    print(f"as read {v:+.3f} +- {ve:.3f} ppm; {d.NAME} {m:+.3f} +- {e:.3f}")
     print(f"the transmitter is {v - m:+.3f} +- {np.hypot(e, ve):.3f} ppm = {(v - m) * a.mhz:+.0f} Hz at {a.mhz} MHz")
 
 def tune(a):
     goal, step, rate = a.mhz * 1e6, 1.6e6, TETRA_FS
     n = max(0, int(np.ceil((a.span / 2 * 1e6 - step / 2) / step)))
     centres = [int(goal + 0.4e6 + k * step) for k in range(-n - 1, n + 1)]  # never on the goal: a false peak is there
-    d = Dongle(a.port, a.ppm)
+    d, gain = radio(a, a.ppm), a.gain
+    gain = d.TUNE if gain is None else gain
     print(f"Goal {a.mhz} MHz, crystal corrected by {a.ppm} ppm. Hold the button; Ctrl-C ends", flush=True)
     def look(c, sec):
-        x, _ = iq(d.take(c, rate, a.gain, sec))
+        x, _ = iq(d.take(c, rate, gain, sec))
         e = (np.abs(x[:len(x) // 32 * 32]) ** 2).reshape(-1, 32).mean(1)
         return x, float(e.max()), float(np.median(e))
     def peak(x, c):
@@ -415,30 +539,40 @@ def tune(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stations.json")
-    ap.add_argument("--port", type=int, default=17235, help="local port for rtl_tcp")
-    ap.add_argument("--stations", default=here, help="the file scan writes")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("scan").set_defaults(run=scan)
-    p = sub.add_parser("measure"); p.set_defaults(run=measure)
-    p.add_argument("--seconds", type=float, default=60)
-    p.add_argument("--verbose", action="store_true", help="each station too")
-    p = sub.add_parser("check"); p.set_defaults(run=check)
-    p.add_argument("--ppm", type=float, required=True)
-    p.add_argument("--seconds", type=float, default=60)
-    p = sub.add_parser("carrier"); p.set_defaults(run=measure_carrier)
-    p.add_argument("mhz", type=float)
-    p.add_argument("--gain", type=float, default=0.9, help="dB; start low, the transmitter is close")
-    p.add_argument("--readings", type=int, default=30)
-    p.add_argument("--wait", type=float, default=90, help="seconds to wait for the transmissions")
-    p.add_argument("--seconds", type=float, default=60, help="on the stations, half before and half after")
-    p = sub.add_parser("tune"); p.set_defaults(run=tune)
-    p.add_argument("mhz", type=float, help="the frequency wanted")
-    p.add_argument("--ppm", type=float, default=0.0, help="the dongle's error, from measure")
-    p.add_argument("--span", type=float, default=10, help="MHz to search round it")
-    p.add_argument("--width", type=float, default=100, help="kHz each side on the gauge")
-    p.add_argument("--gain", type=float, default=14.4)
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap.add_argument("--radio", choices=("rtl", "rsp1"), default="rtl", help="the receiver: an RTL-SDR, or an SDRplay RSP1")
+    ap.add_argument("--port", type=int, default=17235, help="local port for rtl_tcp, RTL-SDR only (%(default)s)")
+    ap.add_argument("--stations", metavar="FILE",
+                    help="the list scan writes: stations.json, or stations-rsp1.json for the RSP1, beside this script")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    def command(name, run, text):
+        p = sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + ".")
+        p.set_defaults(run=run)
+        return p
+    seconds = "how long to measure (%(default)g)"
+    gain = "dB, up to about 50 on an RTL-SDR and 65 on an RSP1"
+    command("scan", scan, "find usable stations here and save them; takes a few minutes, once per place")
+    p = command("measure", measure, "measure the receiver's error in ppm from the saved stations")
+    p.add_argument("--seconds", type=float, default=60, help=seconds)
+    p.add_argument("--verbose", action="store_true", help="show each station too")
+    p = command("check", check, "measure the error left with a correction applied, against none")
+    p.add_argument("--ppm", type=float, required=True, help="the correction to try: the number measure gave, same sign")
+    p.add_argument("--seconds", type=float, default=60, help=seconds)
+    p = command("carrier", measure_carrier, "measure a transmitter's own error, the receiver's taken out; it asks you to transmit")
+    p.add_argument("mhz", type=float, metavar="MHZ", help="the frequency the transmitter is set to")
+    p.add_argument("--gain", type=float, metavar="DB", help=f"{gain}; starts low, the transmitter is close "
+                   f"({Dongle.NEAR}, RSP1 {RSP1.NEAR})")
+    p.add_argument("--readings", type=int, default=30, metavar="N", help="readings of the transmitter to take (%(default)s)")
+    p.add_argument("--wait", type=float, default=90, metavar="SECONDS", help="how long to wait for them (%(default)g)")
+    p.add_argument("--seconds", type=float, default=60, help="time on the stations, half before and half after (%(default)g)")
+    p = command("tune", tune, "show a nearby transmitter's frequency live while you adjust it; Ctrl-C ends")
+    p.add_argument("mhz", type=float, metavar="MHZ", help="the frequency wanted")
+    p.add_argument("--ppm", type=float, default=0.0, help="the receiver's error, from measure (%(default)g)")
+    p.add_argument("--span", type=float, default=10, metavar="MHZ", help="width to search round it (%(default)g)")
+    p.add_argument("--width", type=float, default=100, metavar="KHZ", help="each side of the gauge (%(default)g)")
+    p.add_argument("--gain", type=float, metavar="DB", help=f"{gain} ({Dongle.TUNE}, RSP1 {RSP1.TUNE})")
     a = ap.parse_args()
+    a.stations = a.stations or os.path.join(here, "stations-rsp1.json" if a.radio == "rsp1" else "stations.json")
     try:
         a.run(a)
     except KeyboardInterrupt:

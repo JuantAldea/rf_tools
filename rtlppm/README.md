@@ -1,13 +1,13 @@
 # rtlppm
 
-Measures how far off an RTL-SDR's frequency is, using transmitters that are already on the air: TV (DVB-T), mobile masts
+Measures how far off an RTL-SDR's or SDRplay RSP1's frequency is, using transmitters that are already on the air: TV (DVB-T), mobile masts
 (LTE, and 5G at 15 kHz spacing) and TETRA base stations. It can then measure your own transmitter's error too.
 
 It only receives, and it decodes nothing: it uses the signals' fixed timing structure, not what they carry.
 
 ## You need
 
-- An RTL-SDR with an antenna, and `rtl_tcp` (from the rtl-sdr package)
+- An RTL-SDR with an antenna, and `rtl_tcp` (from the rtl-sdr package). Or an [RSP1](#rsp1)
 - Python 3.10 or newer, and numpy
 
 Only one program can use the dongle at a time, so close SDR++ and the like first.
@@ -24,6 +24,25 @@ python3 rtlppm.py tune 433.9 --ppm 0.39   # live reading while you adjust a tran
 
 `stations.json` is read by all the other commands. Scan again when you move, or when `measure` finds too few good readings.
 Keep several lists with `--stations FILE` before the command. The list shows roughly where you are, so git ignores it.
+
+## RSP1
+
+An SDRplay RSP1, or a clone such as the MSI.SDR, works too. Put `--radio rsp1` before the command:
+
+```sh
+python3 rtlppm.py --radio rsp1 scan
+python3 rtlppm.py --radio rsp1 measure
+```
+
+- It needs SDRplay's driver (API 3) and [SoapySDR](https://github.com/pothosware/SoapySDR) with its
+  [SDRplay module](https://github.com/pothosware/SoapySDRPlay3). `SoapySDRUtil --find="driver=sdrplay"` should list it.
+- It keeps its own list, `stations-rsp1.json`.
+- On a clone with a connector for each band, use the UHF one (400 or 420 to 1000 MHz).
+- **The sign changes in other programs.** `measure` gives the error, and `--ppm` here takes that same number. The PPM setting
+  of SDRplay's driver, which CubicSDR and GNU Radio pass on, takes the opposite: for a receiver that reads 1.7 ppm high, -1.7.
+  `measure` prints that number too.
+- `--gain` goes from 0 to 65 dB.
+- "no RSP1 found" after using libmirisdr: unplug it and plug it in again.
 
 ## Transmitting
 

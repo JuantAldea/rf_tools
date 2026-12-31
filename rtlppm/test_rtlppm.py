@@ -64,6 +64,31 @@ class Signals(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertAlmostEqual(found[0], 400.2e6, delta=1500)
 
+    def test_rsp1_samples(self):
+        """The RSP1's 16-bit samples at its one rate read the same as the dongle's bytes at each signal's own."""
+        fs = r.RSP1.FS
+        def raw(x, rate):
+            x = 20_000 * x / np.abs(x).max()
+            return np.stack([x.real, x.imag], 1).ravel().round().astype(np.int16), rate
+        tone = raw(shifted(np.ones(800_000), 250_123, fs), r.TETRA_FS)
+        x, clip = r.iq(tone)
+        self.assertEqual((len(x), clip), (409_600, 0))
+        self.assertAlmostEqual(r.carrier(x, r.TETRA_FS, 250_000), 123, delta=1)
+        for kind, n, guard, at in (("tv", 1792, 448, 546e6), ("mobile", 128, 9, 806e6)):
+            rate = r.KINDS[kind][0]
+            x = ofdm(self.rng, n, [guard + 1] + [guard] * 6 if kind == "mobile" else [guard], 480_000 // (n + guard))
+            m = len(x) // 24 * 24
+            f = np.fft.fft(shifted(x[:m], 170, rate))
+            f = np.concatenate([f[:m // 2], np.zeros(m * fs // rate - m), f[m // 2:]])
+            got, step, q, clip = r.read(kind, raw(np.fft.ifft(f), rate), int(at), at / 1e6)
+            self.assertAlmostEqual(got, 170, delta=5)
+            self.assertGreater(q, 0.5)
+
+    def test_rsp1_clipping(self):
+        a = np.zeros(80_000, np.int16)
+        a[:800] = 32767
+        self.assertAlmostEqual(r.iq((a, r.DVB_FS))[1], 0.01)
+
     def test_outliers(self):
         v = [("tv", 0.0, 500.0, 0, 0.4 + self.rng.normal(0, 0.1)) for _ in range(30)]
         self.assertEqual(r.agreeing(v + [("tetra", 0.0, 428.15, 0, 4.4)]), v)
