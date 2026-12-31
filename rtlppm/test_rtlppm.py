@@ -1,0 +1,85 @@
+"""python3 -m unittest: made-up signals with a known error, no dongle needed."""
+import unittest
+import numpy as np
+import rtlppm as r
+
+def noisy(x, rng, level=0.1):
+    x = x / np.abs(x).std()
+    return x + level * (rng.normal(size=len(x)) + 1j * rng.normal(size=len(x)))
+
+def ofdm(rng, n, guards, count):
+    out = []
+    for i in range(count):
+        s = np.fft.ifft(rng.choice([1, -1, 1j, -1j], n))
+        out += [s[-guards[i % len(guards)]:], s]
+    return np.concatenate(out)
+
+def shifted(x, hz, rate):
+    return x * np.exp(2j * np.pi * hz * np.arange(len(x)) / rate)
+
+class Signals(unittest.TestCase):
+    def setUp(self):
+        self.rng = np.random.default_rng(1)
+
+    def test_mobile(self):
+        x = ofdm(self.rng, 128, [10, 9, 9, 9, 9, 9, 9], 4000)
+        for err in (-1800, -35, 0, 300, 2100):
+            f, step, q = r.mobile(noisy(shifted(x, 806e6 + err - 806.04e6, r.LTE_FS), self.rng), 806.04e6)
+            self.assertAlmostEqual(f, err, delta=5)
+            self.assertGreater(q, 0.5)
+
+    def test_tv(self):
+        x = ofdm(self.rng, 1792, [448], 250)
+        for err in (-400, 0, 190, 500):
+            f, step, q = r.tv(noisy(shifted(x, 546e6 + err - 546.07e6, r.DVB_FS), self.rng), 546.07e6)
+            self.assertAlmostEqual(f, err, delta=5)
+            self.assertGreater(q, 0.5)
+
+    def test_tetra(self):
+        n, sps = 9000, r.TETRA_FS / r.SYM
+        ph = np.cumsum(self.rng.choice([1, 3, -1, -3], n)) * np.pi / 4
+        t = np.arange(int((n - 2) * sps)) / sps
+        k = t.astype(int); w = (1 - np.cos(np.pi * (t - k))) / 2
+        x = np.exp(1j * ph[k]) * (1 - w) + np.exp(1j * ph[k + 1]) * w
+        for err in (-900, 0, 170):
+            f, step, q = r.tetra(noisy(shifted(x, 400e6 + err - 400.2e6, r.TETRA_FS), self.rng), 400.2e6, 400e6)
+            self.assertAlmostEqual(f, err, delta=15)
+            self.assertGreater(q, 0.5)
+
+    def test_noise_is_no_station(self):
+        x = self.rng.normal(size=800_000) + 1j * self.rng.normal(size=800_000)
+        self.assertLess(r.mobile(x, 806e6)[2], 0.3)
+        self.assertLess(r.tv(x, 546e6)[2], 0.1)
+        self.assertLess(r.tetra(x, 400.2e6, 400e6)[2], 0.3)
+        self.assertIsNone(r.carrier(x, r.TETRA_FS, 0))
+
+    def test_blocks(self):
+        """A TETRA-wide block is found; a plain carrier beside it is not."""
+        n = 400_000
+        y = np.fft.ifft(np.fft.fft(self.rng.normal(size=n) + 1j * self.rng.normal(size=n)) * (np.abs(np.fft.fftfreq(n, 1 / r.TETRA_FS)) < 9000))
+        x = shifted(y / y.std(), 200e3, r.TETRA_FS) + shifted(np.ones(n), -300e3, r.TETRA_FS)
+        x = 20 * noisy(x, self.rng, 0.3) + 127.5 * (1 + 1j)
+        raw = np.stack([x.real, x.imag], 1).ravel().clip(0, 255).astype(np.uint8).tobytes()
+        found = r.blocks(raw, 400e6)
+        self.assertEqual(len(found), 1)
+        self.assertAlmostEqual(found[0], 400.2e6, delta=1500)
+
+    def test_outliers(self):
+        v = [("tv", 0.0, 500.0, 0, 0.4 + self.rng.normal(0, 0.1)) for _ in range(30)]
+        self.assertEqual(r.agreeing(v + [("tetra", 0.0, 428.15, 0, 4.4)]), v)
+
+    def test_carrier(self):
+        x = shifted(np.ones(200_000), 250_123, r.TETRA_FS)
+        self.assertAlmostEqual(r.carrier(noisy(x, self.rng, 0.02), r.TETRA_FS, 250_000), 123, delta=1)
+
+    def test_coarse(self):
+        """Large errors are found although each station alone repeats every few ppm."""
+        st = [(1116.07, f) for f in (482, 514, 546, 634, 682)] + [(5000, f) for f in (783, 806, 816)]
+        for ppm in (-63.4, -7.7, 0.39, 28.1, 71.0):
+            rows = [(r.wrap(ppm * f + self.rng.normal(0, 60), s), s, f) for s, f in st]
+            got, clear = r.coarse(rows)
+            self.assertAlmostEqual(got, ppm, delta=0.2)
+            self.assertGreater(clear, 0.05)
+
+if __name__ == "__main__":
+    unittest.main()
