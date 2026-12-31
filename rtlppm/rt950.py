@@ -5,11 +5,13 @@
     rt950.py set 433.9           put slot A on a frequency
     rt950.py key 433.9           one Dry TX transmission, 5 seconds
     rt950.py measure 433.9       rtlppm.py's carrier command, keying the radio when it asks
+    rt950.py selfcheck           the radio's error by its own receiver, from TETRA stations; it never transmits
 
 It runs Ferrite's own tools/ferrite_link.py, which is not part of this project: give its path with --link, or in the
 FERRITE_LINK variable. That tool needs pyserial. See RT950.md.
 """
-import argparse, os, re, subprocess, sys, threading, time
+import argparse, os, re, signal, subprocess, sys, threading, time
+import selfcheck
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SLOT = re.compile(r"^A(\*?) vfo (\d+\.\d+) MHz (\w+) (\w+) txtone (0x[0-9A-Fa-f]+) rxtone (0x[0-9A-Fa-f]+) offset (-?[\d.]+)", re.M)
@@ -156,6 +158,11 @@ def main():
             p.add_argument("--seconds", type=float, default=5, help="(%(default)g)")
         if name == "measure":
             p.add_argument("extra", nargs=argparse.REMAINDER, help="for example --gain 14.4, or first --radio rsp1")
+    p = sub.add_parser("selfcheck", help="measure the radio's error with its own receiver, about 2 minutes")
+    p.add_argument("--rounds", type=int, default=2, choices=range(1, 21), metavar="N",
+                   help="times round the stations (%(default)s)")
+    p.add_argument("--pretend", type=float, default=0, metavar="PPM",
+                   help="to test the command: act as if the radio's clock were this much faster")
     a = ap.parse_args()
     if not a.link or not os.path.isfile(a.link):
         sys.exit("Ferrite's ferrite_link.py not found: give its path with --link or in FERRITE_LINK")
@@ -170,9 +177,16 @@ def main():
             print(f"slot A is on {a.mhz} MHz")
         elif a.cmd == "key":
             print(radio.key(a.mhz, a.seconds).strip())
+        elif a.cmd == "selfcheck":
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that it puts slot A back on this too
+            cable = selfcheck.Cable(a.link, a.port, a.pretend)
+            try:
+                selfcheck.selfcheck(cable, a.rounds, lambda text: print(text, flush=True))
+            finally:
+                cable.close()
         else:
             sys.exit(measure(radio, a.mhz, a.extra))
-    except Refused as e:
+    except (Refused, selfcheck.Stopped) as e:
         sys.exit(f"stopped: {e}")
     except KeyboardInterrupt:
         sys.exit("stopped")

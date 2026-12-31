@@ -113,4 +113,25 @@ Ten TETRA stations, on UHF, with test scripts that aren't in this folder:
   reflections tilt each station's edges. The SDRs' result stands.
 - **Not used:** a first slow run on seven stations, +0.06 +- 0.11 ppm. Its outer edges were partly in the noise.
 
+### `selfcheck`
+
+`rt950.py selfcheck` does the slow way by itself: see [RT950.md](RT950.md#without-an-sdr-selfcheck). To test it, the radio was
+tuned off by a known amount, as if its clock were that much faster. It used eight stations each time:
+
+| Offset | Found | Difference |
+|---|---|---|
+| none | -0.04 ppm | -0.04 |
+| +0.28, hidden until the end | +0.23 ppm | -0.05 |
+| +1.80, hidden until the end | +1.76 ppm | -0.04 |
+| +3.00 | +2.96 ppm | -0.04 |
+| -4.00 | -4.02 ppm | -0.02 |
+
+It finds a change to within 0.05 ppm. But every run is some 0.13 ppm under the SDRs' +0.09, which is why it gives its results as
++- 0.16 ppm. Tested on this one radio, in one place.
+
+**TV and mobile don't work for the radio.** It hears only a sliver of such wide signals. Inside the TV channels it read much the
+same level as between them. Two mobile carriers near 783 and 816 MHz stood out by some 10 dB, but their edges were blurred and
+changed between two looks. That TETRA is as good a reference shows in part 1: the SDRs measured all three kinds, and they agree
+to 0.01 ppm on the RTL-SDR and 0.05 on the RSP1.
+
 Another receiver or radio can differ, and all of them move with temperature: see the [calibration manual](CALIBRATION.md).

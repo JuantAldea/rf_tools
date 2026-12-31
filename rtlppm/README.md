@@ -4,7 +4,8 @@ Measures how far off an RTL-SDR's or SDRplay RSP1's frequency is, using transmit
 (LTE, and 5G at 15 kHz spacing) and TETRA base stations. It can then measure your own transmitter's error too.
 
 - **[Calibration manual](CALIBRATION.md):** step by step for the receiver, a radio and a UV-K5's correction.
-- **[Controlling an RT-950 Pro](RT950.md):** a script that sets it up and keys it over the cable, and what can go wrong.
+- **[Controlling an RT-950 Pro](RT950.md):** a script that sets it up and keys it over the cable, and what can go wrong. Its
+  `selfcheck` lets the radio measure its own error, without an SDR.
 - **[Results](RESULTS.md):** an RTL-SDR and an RSP1 calibrated, and an RT-950 Pro measured with both.
 
 `rtlppm.py` only receives, and it decodes nothing: it uses the signals' fixed timing structure, not what they carry.
